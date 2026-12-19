@@ -1,0 +1,261 @@
+name: Build KASHI
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Project banao
+        run: |
+          mkdir -p app/src/main/java/com/kashi/app
+          cat > settings.gradle <<'KASHI_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          KASHI_EOF
+          cat > build.gradle <<'KASHI_EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          KASHI_EOF
+          cat > app/build.gradle <<'KASHI_EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.kashi.app'
+            compileSdk 34
+            defaultConfig { applicationId 'com.kashi.app'; minSdk 30; targetSdk 34; versionCode 1; versionName '1' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          KASHI_EOF
+          cat > app/src/main/AndroidManifest.xml <<'KASHI_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.CALL_PHONE"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+            <queries>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="KASHI" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".KashiService" android:exported="false" android:foregroundServiceType="microphone"/>
+            </application>
+          </manifest>
+          KASHI_EOF
+          cat > app/src/main/java/com/kashi/app/MainActivity.kt <<'KASHI_EOF'
+          package com.kashi.app
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.*
+          
+          class MainActivity : Activity() {
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              val p = getSharedPreferences("k", 0)
+              val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
+              l.setPadding(48, 120, 48, 48); l.setBackgroundColor(Color.parseColor("#05070D"))
+              fun tv(t: String) = TextView(this).also { it.text = t; it.setTextColor(Color.parseColor("#19E6FF")); it.textSize = 16f }
+              fun et(v: String) = EditText(this).also { it.setText(v); it.setTextColor(Color.WHITE) }
+              val title = tv("KASHI"); title.textSize = 34f
+              val key = et(p.getString("key", "") ?: "")
+              val model = et(p.getString("model", "gemini-3.5-flash-lite") ?: "")
+              val go = Button(this); go.text = "START (sunna shuru)"
+              val stop = Button(this); stop.text = "STOP"
+              go.setOnClickListener {
+                p.edit().putString("key", key.text.toString().trim()).putString("model", model.text.toString().trim()).apply()
+                if (checkSelfPermission("android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED) {
+                  requestPermissions(arrayOf("android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS", "android.permission.CALL_PHONE"), 1)
+                  Toast.makeText(this, "Permission allow karke dobara START dabao", Toast.LENGTH_LONG).show()
+                } else if (!Settings.canDrawOverlays(this)) {
+                  startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  Toast.makeText(this, "KASHI ko ON karo, phir wapas aake START dabao", Toast.LENGTH_LONG).show()
+                } else {
+                  startForegroundService(Intent(this, KashiService::class.java))
+                  Toast.makeText(this, "KASHI chalu. Ab bolo: KASHI ...", Toast.LENGTH_LONG).show()
+                }
+              }
+              stop.setOnClickListener { stopService(Intent(this, KashiService::class.java)) }
+              l.addView(title); l.addView(tv("Gemini API key")); l.addView(key)
+              l.addView(tv("Gemini model")); l.addView(model); l.addView(go); l.addView(stop)
+              setContentView(l)
+            }
+          }
+          KASHI_EOF
+          cat > app/src/main/java/com/kashi/app/KashiService.kt <<'KASHI_EOF'
+          package com.kashi.app
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.*
+          import android.speech.*
+          import android.speech.tts.*
+          import org.json.*
+          import java.net.*
+          import java.util.*
+          
+          class KashiService : Service() {
+            private lateinit var tts: TextToSpeech
+            private var sr: SpeechRecognizer? = null
+            private val h = Handler(Looper.getMainLooper())
+            private var awake = 0L
+            private var busy = false
+            private val hist = JSONArray()
+            private val apps = mapOf("youtube" to "com.google.android.youtube", "instagram" to "com.instagram.android", "whatsapp" to "com.whatsapp", "chrome" to "com.android.chrome", "snapchat" to "com.snapchat.android", "spotify" to "com.spotify.music", "maps" to "com.google.android.apps.maps")
+            private val sys = """Tum KASHI ho, ek mahila voice assistant. Hinglish me chhota, dosti wala jawab do (1-2 vakya). Sirf JSON do: {"say":"bolne wala text","action":"none|youtube|search|open_url|open_app|call|torch_on|torch_off|battery","arg":"query ya url"}. youtube=arg me gaana/video ka naam, search=arg me google query, open_url=arg me poora https url, open_app=arg me app ka naam (youtube/instagram/whatsapp/chrome/snapchat/spotify/maps), call=arg me sirf number, torch_on/torch_off/battery me arg khali. Abhi ka samay: """
+          
+            override fun onBind(i: Intent?): IBinder? = null
+            override fun onStartCommand(i: Intent?, f: Int, s: Int) = START_STICKY
+          
+            override fun onCreate() {
+              super.onCreate()
+              getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("k", "KASHI", NotificationManager.IMPORTANCE_LOW))
+              val n = Notification.Builder(this, "k").setContentTitle("KASHI sun rahi hai").setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+              startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+              tts = TextToSpeech(this) { st ->
+                if (st == TextToSpeech.SUCCESS) {
+                  tts.language = Locale("hi", "IN"); tts.setSpeechRate(0.8f)
+                  tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(u: String?) {}
+                    override fun onError(u: String?) { h.post { busy = false; listen() } }
+                    override fun onDone(u: String?) { h.post { busy = false; listen() } }
+                  })
+                  speak("Namaste, main KASHI hoon.")
+                }
+              }
+            }
+          
+            private fun beep(mute: Boolean) {
+              val am = getSystemService(AudioManager::class.java)
+              val d = if (mute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
+              for (x in intArrayOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM)) { try { am.adjustStreamVolume(x, d, 0) } catch (e: Exception) {} }
+            }
+          
+            private fun speak(t: String) { busy = true; beep(false); sr?.cancel(); tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u") }
+          
+            private fun listen() {
+              if (busy) return
+              sr?.destroy()
+              sr = SpeechRecognizer.createSpeechRecognizer(this)
+              sr!!.setRecognitionListener(object : RecognitionListener {
+                override fun onResults(b: Bundle) {
+                  val t = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                  if (t != null) heard(t) else h.postDelayed({ listen() }, 300)
+                }
+                override fun onError(e: Int) { h.postDelayed({ listen() }, 600) }
+                override fun onReadyForSpeech(p: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(v: Float) {}
+                override fun onBufferReceived(b: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onPartialResults(b: Bundle?) {}
+                override fun onEvent(t: Int, b: Bundle?) {}
+              })
+              val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, "free_form")
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+              beep(true)
+              sr!!.startListening(i)
+            }
+          
+            private fun heard(t: String) {
+              val m = Regex("kashi|kaashi|kasi|काशी|काशि")
+              val low = t.lowercase()
+              val now = System.currentTimeMillis()
+              if (m.containsMatchIn(low)) {
+                awake = now + 15000
+                val rest = low.replace(m, "").trim()
+                if (rest.length > 1) ask(rest) else speak("Ji, boliye")
+              } else if (now < awake) { awake = now + 15000; ask(t) }
+              else listen()
+            }
+          
+            private fun ask(q: String) {
+              busy = true
+              Thread {
+                var say = "Kuch gadbad ho gayi."; var act = "none"; var arg = ""
+                try {
+                  val p = getSharedPreferences("k", 0)
+                  val key = p.getString("key", "") ?: ""
+                  val model = p.getString("model", "gemini-3.5-flash-lite") ?: ""
+                  hist.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", q))))
+                  while (hist.length() > 10) { hist.remove(0); hist.remove(0) }
+                  val body = JSONObject()
+                    .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys + Date()))))
+                    .put("contents", hist)
+                    .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                  val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key").openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"; c.doOutput = true
+                  c.setRequestProperty("Content-Type", "application/json")
+                  c.outputStream.write(body.toString().toByteArray())
+                  val ok = c.responseCode < 300
+                  val s = (if (ok) c.inputStream else c.errorStream).bufferedReader().readText()
+                  if (ok) {
+                    val t = JSONObject(s).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+                    hist.put(JSONObject().put("role", "model").put("parts", JSONArray().put(JSONObject().put("text", t))))
+                    val r = JSONObject(t)
+                    say = r.optString("say"); act = r.optString("action", "none"); arg = r.optString("arg")
+                  } else say = "Gemini error. Key ya model check karo."
+                } catch (e: Exception) {}
+                h.post { val x = doIt(act, arg); speak(if (x.isNotEmpty()) x else say) }
+              }.start()
+            }
+          
+            private fun go(i: Intent) { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); try { startActivity(i) } catch (e: Exception) {} }
+          
+            private fun doIt(a: String, g: String): String {
+              try {
+                when (a) {
+                  "youtube" -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(g))))
+                  "search" -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(g))))
+                  "open_url" -> go(Intent(Intent.ACTION_VIEW, Uri.parse(g)))
+                  "open_app" -> {
+                    val i = apps[g.lowercase().trim()]?.let { packageManager.getLaunchIntentForPackage(it) }
+                    if (i != null) go(i) else return "Ye app mujhe nahi mila."
+                  }
+                  "call" -> go(Intent(Intent.ACTION_CALL, Uri.parse("tel:" + g)))
+                  "torch_on", "torch_off" -> { val cm = getSystemService(CameraManager::class.java); cm.setTorchMode(cm.cameraIdList[0], a == "torch_on") }
+                  "battery" -> return "Battery " + (getSystemService(BATTERY_SERVICE) as BatteryManager).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + " percent hai."
+                }
+              } catch (e: Exception) { return "Ye kaam nahi ho paaya." }
+              return ""
+            }
+          
+            override fun onDestroy() { beep(false); sr?.destroy(); tts.shutdown(); super.onDestroy() }
+          }
+          KASHI_EOF
+      - name: APK banao
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KASHI-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
